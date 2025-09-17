@@ -1,0 +1,1773 @@
+﻿<?php
+// Scripts inline del simulador (copiado del snippet estable completo)
+?>
+<script type="text/javascript">
+        /**
+         * SIMULADOR DE TRADING BINARIO - INVEO
+         * Sistema de trading optimizado con integración API INVEO
+         */
+
+        class InveoTradingSimulator {
+            constructor(uniqueId = null) {
+                this.uniqueId = uniqueId || 'default';
+                
+                this.config = {
+                    baseApiUrl: 'https://inveo.com.co/inveo_apis_trade/socket_stocks/individual_stocks.php',
+                    defaultBalance: 0,
+                    minInvestment: 1,
+                    maxInvestment: 1000,
+                    priceHistoryLength: 100,
+                    updateInterval: 3000, // Cada 3 segundos para APIs reales
+                    activeAssetsRefreshMs: 5000, // Refresco de activos con trades cada 5s
+                    maxApiFailures: 5,
+                    payoutRates: {
+                        // Payouts realistas como brokers reales
+                        normal: 0.75,        // 75% para operaciones normales
+                        lowVolatility: 0.70, // 70% para baja volatilidad
+                        highVolatility: 0.85, // 85% para alta volatilidad
+                        default: 0.75        // Por defecto 75%
+                    }
+                };
+
+                this.state = {
+                    balance: this.config.defaultBalance,
+                    currentAsset: 'AAPL',
+                    currentPrice: 0,
+                    lastPrice: 0,
+                    marketData: {
+                        volume: 0,
+                        change: 0,
+                        changePercent: '0%',
+                        previousClose: 0,
+                        lastUpdated: null,
+                        timestamp: null
+                    },
+                    priceHistory: [],
+                    // Caché de precios por símbolo para trades en otros activos
+                    assetPriceCache: {}, // { [symbol]: { price: number, timestamp: number } }
+                    activeTrades: [],
+                    tradeHistory: [],
+                    isLoading: false,
+                    lastUpdate: null,
+                    apiFailures: 0,
+                    lastApiPrice: null,
+                    priceChangeCount: 0
+                };
+
+                this.elements = {};
+                this.chart = null;
+                this.intervals = {
+                    priceUpdate: null,
+                    tradeChecks: null,
+                    // Nuevo: refresco de precios para activos de operaciones activas distintos al visible
+                    activeAssetsUpdate: null
+                };
+
+                this.init();
+            }
+
+            // Enviar operación cerrada al servidor (si hay sesión)
+            async sendTradeToServer(historyRecord) {
+                try {
+                    if (!window.inveoConfig || !inveoConfig.user || !inveoConfig.user.loggedIn) return;
+                    const side = historyRecord.direction === 'UP' ? 'CALL' : 'PUT';
+                    const result = historyRecord.result === 'lose' ? 'loss' : historyRecord.result; // normalizar clave
+                    const fd = new FormData();
+                    fd.append('action', (inveoConfig.endpoints && inveoConfig.endpoints.tradesAdd) || 'inveo_add_trade');
+                    fd.append('nonce', inveoConfig.nonce || '');
+                    fd.append('id', String(historyRecord.id));
+                    const exitTs = (historyRecord.exitTime instanceof Date ? historyRecord.exitTime : new Date(historyRecord.exitTime)).getTime();
+                    // Guardar timestamps en milisegundos (coherente con servidor/admin)
+                    fd.append('ts', String(exitTs));
+                    fd.append('symbol', historyRecord.asset);
+                    fd.append('side', side);
+                    fd.append('amount', String(historyRecord.amount));
+                    fd.append('entry_price', String(historyRecord.entryPrice));
+                    fd.append('expiry_ts', String(historyRecord.expiryTimestamp));
+                    fd.append('result', result);
+                    fd.append('payout', String(historyRecord.profit));
+                    fd.append('balance_after', String(this.state.balance));
+                    await fetch(inveoConfig.ajaxUrl, { method: 'POST', body: fd, credentials: 'same-origin' });
+                } catch (e) {
+                    console.warn('No se pudo enviar trade al servidor:', e);
+                }
+            }
+
+            async init() {
+                try {
+                    console.log('🚀 Iniciando simulador INVEO...');
+                    this.showLoading();
+                    
+                    this.initializeDOM();
+                    console.log('✅ DOM inicializado');
+                    
+                    this.loadConfigFromContainer();
+                    console.log('✅ Configuración cargada:', this.config);
+                    
+                    this.loadStoredData();
+                    console.log('✅ Datos almacenados cargados');
+                    
+                    this.initializeChart();
+                    console.log('✅ Gráfico inicializado');
+                    
+                    this.bindEvents();
+                    console.log('✅ Eventos vinculados');
+                    
+                    await this.fetchInitialData();
+                    console.log('✅ Datos iniciales obtenidos');
+
+                    // Si el usuario está logueado, sincronizar saldo desde el servidor (user meta)
+                    await this.loadWalletFromServer();
+                    
+                    this.startRealTimeUpdates();
+                    console.log('✅ Actualizaciones en tiempo real iniciadas');
+                    
+                    this.hideLoading();
+                    console.log('🎉 Simulador completamente inicializado');
+                    
+                } catch (error) {
+                    console.error('❌ Error inicializando aplicación:', error);
+                    this.hideLoading();
+                    this.showNotification('Error al inicializar la aplicación: ' + error.message, 'error');
+                }
+            }
+
+            async updateWalletMeta(newBalance) {
+                try {
+                    if (!window.inveoConfig || !inveoConfig.user || !inveoConfig.user.loggedIn) return;
+                    const fd = new FormData();
+                    fd.append('action', (inveoConfig.endpoints && inveoConfig.endpoints.walletSet) || 'inveo_set_wallet_demo');
+                    fd.append('nonce', inveoConfig.nonce || '');
+                    fd.append('balance', String(newBalance));
+                    await fetch(inveoConfig.ajaxUrl, { method: 'POST', body: fd, credentials: 'same-origin' });
+                } catch (e) {
+                    console.warn('No se pudo sincronizar wallet demo:', e);
+                }
+            }
+
+            async loadWalletFromServer() {
+                try {
+                    if (!window.inveoConfig || !inveoConfig.user || !inveoConfig.user.loggedIn) return;
+                    const fd = new FormData();
+                    fd.append('action', (inveoConfig.endpoints && inveoConfig.endpoints.walletGet) || 'inveo_get_wallet_demo');
+                    fd.append('nonce', inveoConfig.nonce || '');
+                    const res = await fetch(inveoConfig.ajaxUrl, { method: 'POST', body: fd, credentials: 'same-origin' });
+                    const json = await res.json();
+                    if (json && json.success && json.data && typeof json.data.balance === 'number') {
+                        this.state.balance = json.data.balance;
+                        this.updateUI();
+                        this.saveData();
+                    }
+                } catch (e) {
+                    console.warn('No se pudo cargar wallet demo del servidor:', e);
+                }
+            }
+
+            loadConfigFromContainer() {
+                const container = document.getElementById(this.uniqueId);
+                if (container && container.dataset.config) {
+                    try {
+                        const config = JSON.parse(container.dataset.config);
+                        
+                        if (config.balance) this.state.balance = config.balance;
+                        if (config.minInvestment) this.config.minInvestment = config.minInvestment;
+                        if (config.maxInvestment) this.config.maxInvestment = config.maxInvestment;
+                        if (config.payoutRate) this.config.payoutRates.default = config.payoutRate;
+                        this.config.defaultBalance = this.state.balance;
+                        
+                    } catch (error) {
+                        console.error('Error parsing config:', error);
+                    }
+                }
+            }
+
+            // Formateadores garantizados es-CO (puntos para miles, coma para decimales)
+            formatMoney(value, decimals = 2) {
+                const negative = Number(value) < 0;
+                const nStr = Math.abs(Number(value) || 0).toFixed(decimals);
+                const parts = nStr.split('.');
+                parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+                return (negative ? '-' : '') + '$' + parts[0] + (decimals ? ',' + parts[1] : '');
+            }
+
+            formatNumber(value, decimals = 2) {
+                const negative = Number(value) < 0;
+                const nStr = Math.abs(Number(value) || 0).toFixed(decimals);
+                const parts = nStr.split('.');
+                parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+                return (negative ? '-' : '') + parts[0] + (decimals ? ',' + parts[1] : '');
+            }
+
+            initializeDOM() {
+                const container = document.getElementById(this.uniqueId);
+                if (!container) {
+                    console.error('Container not found:', this.uniqueId);
+                    return;
+                }
+
+                // Buscar elementos dentro del contenedor
+                this.elements = {
+                    balance: container.querySelector('.balance-amount'),
+                    asset_select: container.querySelector('.asset-dropdown'),
+                    current_price: container.querySelector('.current-price'),
+                    price_change: container.querySelector('.price-change'),
+                    volume: container.querySelector('.volume'),
+                    price_change_value: container.querySelector('.price-change-value'),
+                    previous_close: container.querySelector('.previous-close'),
+                    last_updated: container.querySelector('.last-updated'),
+                    market_status: container.querySelector('.market-status'),
+                    investment_amount: container.querySelector('.investment-amount'),
+                    expiry_time: container.querySelector('.expiry-time'),
+                    payout_rate: container.querySelector('.payout-rate'),
+                    payout_up: container.querySelector('.payout-up'),
+                    payout_down: container.querySelector('.payout-down'),
+                    trade_up: container.querySelector('.trade-up'),
+                    trade_down: container.querySelector('.trade-down'),
+                    active_trades_list: container.querySelector('.active-trades-list'),
+                    active_count: container.querySelector('.active-count'),
+                    history_list: container.querySelector('.history-list'),
+                    total_trades: container.querySelector('.total-trades'),
+                    winning_trades: container.querySelector('.winning-trades'),
+                    losing_trades: container.querySelector('.losing-trades'),
+                    win_rate: container.querySelector('.win-rate'),
+                    clear_history: container.querySelector('.clear-history'),
+                    export_excel: container.querySelector('.export-excel'),
+                    export_csv: container.querySelector('.export-csv'),
+                    reset_data: container.querySelector('.reset-data'),
+                    notifications: container.querySelector('.notifications'),
+                    loading_overlay: container.querySelector('.loading-overlay'),
+                    price_chart: container.querySelector('.price-chart')
+                };
+            }
+
+            loadStoredData() {
+                try {
+                    const storageKey = `inveo_trading_data_${this.uniqueId}`;
+                    const stored = localStorage.getItem(storageKey);
+                    if (stored) {
+                        const data = JSON.parse(stored);
+                        this.state.balance = data.balance || this.config.defaultBalance;
+                        this.state.currentAsset = data.currentAsset || 'AAPL';
+                        
+                        // Cargar historial de operaciones y convertir fechas string a objetos Date
+                        if (data.tradeHistory && Array.isArray(data.tradeHistory)) {
+                            this.state.tradeHistory = data.tradeHistory.map(trade => {
+                                // Convertir fechas string de vuelta a objetos Date
+                                if (trade.entryTime && typeof trade.entryTime === 'string') {
+                                    trade.entryTime = new Date(trade.entryTime);
+                                }
+                                if (trade.exitTime && typeof trade.exitTime === 'string') {
+                                    trade.exitTime = new Date(trade.exitTime);
+                                }
+                                return trade;
+                            });
+                        } else {
+                            this.state.tradeHistory = [];
+                        }
+                        
+                        console.log('Loaded stored data:', {
+                            balance: this.state.balance,
+                            historyCount: this.state.tradeHistory.length,
+                            asset: this.state.currentAsset
+                        });
+                        
+                        // Restaurar asset seleccionado
+                        if (this.elements.asset_select) {
+                            this.elements.asset_select.value = this.state.currentAsset;
+                        }
+                        
+                        // Actualizar UI inmediatamente con datos cargados
+                        this.updateUI();
+                    } else {
+                        console.log('No stored data found, using defaults');
+                    }
+                } catch (error) {
+                    console.error('Error cargando datos almacenados:', error);
+                    // Si hay error, limpiar localStorage corrupto y usar valores por defecto
+                    this.clearStoredData();
+                    this.state.tradeHistory = [];
+                    this.state.balance = this.config.defaultBalance;
+                    this.state.currentAsset = 'AAPL';
+                }
+            }
+
+            saveData() {
+                try {
+                    const storageKey = `inveo_trading_data_${this.uniqueId}`;
+                    const dataToSave = {
+                        balance: this.state.balance,
+                        tradeHistory: this.state.tradeHistory,
+                        currentAsset: this.state.currentAsset,
+                        lastUpdate: Date.now()
+                    };
+                    localStorage.setItem(storageKey, JSON.stringify(dataToSave));
+                } catch (error) {
+                    console.error('Error guardando datos:', error);
+                }
+            }
+
+            clearStoredData() {
+                try {
+                    const storageKey = `inveo_trading_data_${this.uniqueId}`;
+                    localStorage.removeItem(storageKey);
+                    console.log('✅ Datos almacenados limpiados');
+                } catch (error) {
+                    console.error('Error limpiando datos almacenados:', error);
+                }
+            }
+
+            initializeChart() {
+                if (!this.elements.price_chart) return;
+                
+                const ctx = this.elements.price_chart.getContext('2d');
+                
+                this.chart = new Chart(ctx, {
+                    type: 'line',
+                    data: {
+                        labels: [],
+                        datasets: [{
+                            label: 'Precio',
+                            data: [],
+                            borderColor: '#00d4aa',
+                            backgroundColor: 'rgba(0, 212, 170, 0.1)',
+                            borderWidth: 2,
+                            pointRadius: 0,
+                            pointHoverRadius: 4,
+                            fill: true,
+                            tension: 0.4
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        interaction: {
+                            intersect: false,
+                            mode: 'index'
+                        },
+                        plugins: {
+                            legend: {
+                                display: false
+                            }
+                        },
+                        scales: {
+                            x: {
+                                display: true,
+                                grid: {
+                                    color: 'rgba(255, 255, 255, 0.1)'
+                                },
+                                ticks: {
+                                    color: '#888'
+                                }
+                            },
+                            y: {
+                                display: true,
+                                grid: {
+                                    color: 'rgba(255, 255, 255, 0.1)'
+                                },
+                                ticks: {
+                                    color: '#888',
+                                    callback: function(value) {
+                                        return '$' + value.toFixed(2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            bindEvents() {
+                if (this.elements.asset_select) {
+                    this.elements.asset_select.addEventListener('change', (e) => {
+                        this.changeAsset(e.target.value);
+                    });
+                }
+
+                if (this.elements.trade_up) {
+                    this.elements.trade_up.addEventListener('click', () => {
+                        this.placeTrade('UP');
+                    });
+                }
+
+                if (this.elements.trade_down) {
+                    this.elements.trade_down.addEventListener('click', () => {
+                        this.placeTrade('DOWN');
+                    });
+                }
+
+                if (this.elements.investment_amount) {
+                    this.elements.investment_amount.addEventListener('input', () => {
+                        this.updatePayoutDisplays();
+                    });
+                }
+
+                if (this.elements.clear_history) {
+                    this.elements.clear_history.addEventListener('click', () => {
+                        this.clearHistory();
+                    });
+                }
+
+                if (this.elements.reset_data) {
+                    this.elements.reset_data.addEventListener('click', () => {
+                        this.resetData();
+                    });
+                }
+
+                // Nuevos eventos para exportar
+                if (this.elements.export_excel) {
+                    this.elements.export_excel.addEventListener('click', () => {
+                        this.exportToExcel();
+                    });
+                }
+
+                if (this.elements.export_csv) {
+                    this.elements.export_csv.addEventListener('click', () => {
+                        this.exportToCSV();
+                    });
+                }
+            }
+
+            async fetchInitialData() {
+                console.log('🔄 Obteniendo datos iniciales de INVEO API...');
+                this.showLoading();
+                try {
+                    const price = await this.fetchAssetPrice();
+                    console.log('💰 Precio inicial obtenido de INVEO:', price);
+                    
+                    if (price !== null && price !== undefined && price > 0) {
+                        this.updatePrice(price);
+                        console.log('✅ Datos reales de INVEO aplicados correctamente');
+                    } else {
+                        throw new Error('Precio inválido recibido de INVEO API');
+                    }
+                } catch (error) {
+                    console.error('❌ Error obteniendo datos de INVEO API:', error);
+                    this.showNotification('Error conectando con INVEO API: ' + error.message, 'error');
+                    throw error; // Re-lanzar el error para evitar funcionalidad demo
+                }
+            }
+
+            async fetchAssetPrice() {
+                try {
+                    // API exacta de INVEO con estructura real
+                    const url = `${this.config.baseApiUrl}?action=get&symbol=${this.state.currentAsset}`;
+                    
+                    const response = await fetch(url, {
+                        method: 'GET',
+                        headers: {
+                            'Accept': 'application/json',
+                            'Cache-Control': 'no-cache'
+                        }
+                    });
+                    
+                    if (!response.ok) {
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+                    
+                    const apiResponse = await response.json();
+                    console.log('🔄 Respuesta de API INVEO:', apiResponse);
+                    
+                    // Estructura real de tu API: success, data.price_data.current_price
+                    if (apiResponse && apiResponse.success && apiResponse.data && apiResponse.data.price_data) {
+                        const stockData = apiResponse.data;
+                        const priceData = stockData.price_data;
+                        
+                        // Extraer precio real de la estructura correcta
+                        const newPrice = parseFloat(priceData.current_price);
+                        
+                        if (!isNaN(newPrice) && newPrice > 0) {
+                            // Actualizar datos del mercado con información real de tu API
+                            this.state.marketData = {
+                                volume: '--', // Tu API no incluye volumen en esta respuesta
+                                change: parseFloat(priceData.price_change || 0),
+                                changePercent: priceData.percent_change ? `${(priceData.percent_change).toFixed(2)}%` : '0.00%',
+                                previousClose: parseFloat(priceData.previous_close || 0),
+                                lastUpdated: stockData.last_updated || new Date().toISOString(),
+                                timestamp: new Date(),
+                                dataSource: 'inveo_api_real',
+                                symbol: stockData.symbol || this.state.currentAsset,
+                                companyName: stockData.company_name || '',
+                                dayHigh: parseFloat(priceData.daily_high || 0),
+                                dayLow: parseFloat(priceData.daily_low || 0),
+                                open: parseFloat(priceData.opening_price || 0)
+                            };
+                            
+                            // Reset contador de fallos si obtenemos precio válido
+                            this.state.apiFailures = 0;
+                            this.state.lastApiPrice = newPrice;
+                            console.log(`✅ Precio real INVEO - ${stockData.symbol}: $${newPrice.toFixed(2)}`);
+                            
+                            return newPrice;
+                        } else {
+                            throw new Error('Precio inválido recibido de INVEO API: ' + newPrice);
+                        }
+                    } else {
+                        throw new Error('Estructura de datos inválida de INVEO API');
+                    }
+                } catch (error) {
+                    this.state.apiFailures++;
+                    console.error(`❌ Error INVEO API (${this.state.apiFailures}/${this.config.maxApiFailures}):`, error.message);
+                    
+                    // Solo usar fallback después de múltiples errores consecutivos
+                    if (this.state.apiFailures >= this.config.maxApiFailures) {
+                        console.log('🔄 Múltiples errores de API, usando precio anterior con micro-variación');
+                        if (this.state.currentPrice > 0) {
+                            // Usar precio anterior con pequeña variación
+                            const variation = (Math.random() - 0.5) * 0.002; // ±0.2%
+                            return this.state.currentPrice * (1 + variation);
+                        }
+                    }
+                    
+                    throw error;
+                }
+            }
+
+            // Obtener precio para un símbolo específico sin alterar el estado del activo actual
+            async fetchPriceForAsset(symbol) {
+                try {
+                    const url = `${this.config.baseApiUrl}?action=get&symbol=${encodeURIComponent(symbol)}`;
+                    const response = await fetch(url, {
+                        method: 'GET',
+                        headers: { 'Accept': 'application/json', 'Cache-Control': 'no-cache' }
+                    });
+                    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+                    const apiResponse = await response.json();
+                    if (apiResponse && apiResponse.success && apiResponse.data && apiResponse.data.price_data) {
+                        const stockData = apiResponse.data;
+                        const priceData = stockData.price_data;
+                        const newPrice = parseFloat(priceData.current_price);
+                        if (!isNaN(newPrice) && newPrice > 0) {
+                            // Guardar en caché con timestamp
+                            this.state.assetPriceCache[symbol] = { price: newPrice, timestamp: Date.now() };
+                            return newPrice;
+                        }
+                    }
+                    throw new Error('Respuesta inválida al obtener precio de ' + symbol);
+                } catch (err) {
+                    console.warn('fetchPriceForAsset error:', symbol, err.message);
+                    // Como fallback, devolver último conocido (si existe) o null
+                    const cached = this.state.assetPriceCache[symbol];
+                    return cached ? cached.price : null;
+                }
+            }
+
+            getCachedPriceFor(symbol) {
+                if (symbol === this.state.currentAsset) return this.state.currentPrice || null;
+                const cached = this.state.assetPriceCache[symbol];
+                return cached ? cached.price : null;
+            }
+
+            async ensureLatestPriceFor(symbol, ttlMs = 5000) {
+                // Si es el activo actual y tenemos precio válido, úsalo
+                if (symbol === this.state.currentAsset) {
+                    if (this.state.currentPrice && this.state.currentPrice > 0) return this.state.currentPrice;
+                    const p = await this.fetchAssetPrice();
+                    return p;
+                }
+                const cached = this.state.assetPriceCache[symbol];
+                const fresh = cached && (Date.now() - cached.timestamp) < ttlMs;
+                if (fresh) return cached.price;
+                const price = await this.fetchPriceForAsset(symbol);
+                return price;
+            }
+
+            calculateChangePercent(currentPrice, previousClose) {
+                if (!previousClose || previousClose === 0) return '0.00%';
+                const change = ((currentPrice - previousClose) / previousClose) * 100;
+                return (change >= 0 ? '+' : '') + change.toFixed(2) + '%';
+            }
+
+            formatVolume(volume) {
+                if (volume >= 1000000) {
+                    return (volume / 1000000).toFixed(1) + 'M';
+                } else if (volume >= 1000) {
+                    return (volume / 1000).toFixed(1) + 'K';
+                }
+                return volume.toString();
+            }
+
+            // Calcula payout dinámico basado en volatilidad de mercado (como brokers reales)
+            calculateDynamicPayout() {
+                // Calcular volatilidad basada en el histórico de precios
+                const recentPrices = this.state.priceHistory.slice(-20); // Últimos 20 puntos
+                
+                if (recentPrices.length < 5) {
+                    return this.config.payoutRates.default;
+                }
+                
+                // Calcular variación promedio de precios
+                let totalChange = 0;
+                let changeCount = 0;
+                
+                for (let i = 1; i < recentPrices.length; i++) {
+                    const change = Math.abs(recentPrices[i].change || 0);
+                    totalChange += change;
+                    changeCount++;
+                }
+                
+                const avgVolatility = changeCount > 0 ? totalChange / changeCount : 0;
+                
+                // Determinar payout basado en volatilidad (como brokers reales)
+                let payoutRate;
+                
+                if (avgVolatility > 2.0) {
+                    // Alta volatilidad = mayor payout (85%)
+                    payoutRate = this.config.payoutRates.highVolatility;
+                } else if (avgVolatility < 0.5) {
+                    // Baja volatilidad = menor payout (70%)
+                    payoutRate = this.config.payoutRates.lowVolatility;
+                } else {
+                    // Volatilidad normal = payout estándar (75%)
+                    payoutRate = this.config.payoutRates.normal;
+                }
+                
+                // Agregar pequeña variación aleatoria (±2%) para simular condiciones reales
+                const randomVariation = (Math.random() - 0.5) * 0.04; // ±2%
+                payoutRate += randomVariation;
+                
+                // Mantener dentro de límites realistas (65%-90%)
+                return Math.max(0.65, Math.min(0.90, payoutRate));
+            }
+
+            // Obtener nivel de volatilidad para indicadores visuales
+            getVolatilityLevel(payoutRate) {
+                if (payoutRate >= 0.80) return 'high';
+                if (payoutRate <= 0.72) return 'low';
+                return 'normal';
+            }
+
+            // Descripción de volatilidad para tooltips
+            getVolatilityDescription(level) {
+                switch(level) {
+                    case 'high': return 'Alta volatilidad - Mayor riesgo, mayor retorno';
+                    case 'low': return 'Baja volatilidad - Menor riesgo, menor retorno';
+                    default: return 'Volatilidad normal - Condiciones estándares de mercado';
+                }
+            }
+
+            updatePrice(newPrice) {
+                const previousPrice = this.state.currentPrice;
+                this.state.currentPrice = newPrice;
+                
+                const timestamp = new Date();
+                this.state.priceHistory.push({
+                    price: newPrice,
+                    timestamp: timestamp,
+                    change: previousPrice > 0 ? ((newPrice - previousPrice) / previousPrice) * 100 : 0,
+                    source: 'api'
+                });
+
+                if (this.state.priceHistory.length > this.config.priceHistoryLength) {
+                    this.state.priceHistory.shift();
+                }
+
+                this.updateChart();
+                this.updateUI();
+                this.state.lastUpdate = Date.now();
+                
+                // Solo log si hay cambio significativo (más de 0.1%)
+                if (previousPrice > 0) {
+                    const changePercent = Math.abs(((newPrice - previousPrice) / previousPrice) * 100);
+                    if (changePercent > 0.1) {
+                        console.log('📈 Precio actualizado:', newPrice.toFixed(2), `(${changePercent > 0 ? '+' : ''}${changePercent.toFixed(2)}%)`);
+                    }
+                } else {
+                    console.log('📈 Precio inicial establecido:', newPrice.toFixed(2));
+                }
+            }
+
+            updateChart() {
+                if (!this.chart || this.state.priceHistory.length === 0) return;
+
+                const labels = this.state.priceHistory.map(item => 
+                    item.timestamp.toLocaleTimeString('es-ES', { 
+                        hour: '2-digit', 
+                        minute: '2-digit', 
+                        second: '2-digit' 
+                    })
+                );
+                
+                const prices = this.state.priceHistory.map(item => item.price);
+
+                this.chart.data.labels = labels;
+                this.chart.data.datasets[0].data = prices;
+                
+                const isUpTrend = prices.length > 1 && prices[prices.length - 1] > prices[prices.length - 2];
+                this.chart.data.datasets[0].borderColor = isUpTrend ? '#00d4aa' : '#ff4757';
+                this.chart.data.datasets[0].backgroundColor = isUpTrend ? 'rgba(0, 212, 170, 0.1)' : 'rgba(255, 71, 87, 0.1)';
+                
+                this.chart.update('none');
+            }
+
+            async changeAsset(asset) {
+                if (asset === this.state.currentAsset) return;
+                
+                this.state.currentAsset = asset;
+                this.state.currentPrice = 0;
+                this.state.priceHistory = [];
+                
+                this.showLoading();
+                await this.fetchAssetPrice();
+                this.updateUI();
+                this.hideLoading();
+                
+                this.saveData();
+            }
+
+            placeTrade(direction) {
+			
+					
+				
+                const amount = parseFloat(this.elements.investment_amount?.value || 10);
+                const expiryTime = parseInt(this.elements.expiry_time?.value || 60);
+                
+                if (amount < this.config.minInvestment || amount > this.config.maxInvestment) {
+                    this.showNotification(`Monto debe estar entre $${this.config.minInvestment} y $${this.config.maxInvestment}`, 'error');
+                    return;
+                }
+                
+                if (amount > this.state.balance) {
+                    this.showNotification('Fondos insuficientes', 'error');
+                    return;
+                }
+                
+                if (this.state.currentPrice <= 0) {
+                    this.showNotification('Esperando datos de precios...', 'error');
+                    return;
+                }
+
+                // Calcular payout dinámico basado en volatilidad actual
+                const dynamicPayoutRate = this.calculateDynamicPayout();
+
+                const trade = {
+                    id: Date.now() + Math.random(),
+                    asset: this.state.currentAsset,
+                    direction: direction,
+                    amount: amount,
+                    entryPrice: this.state.currentPrice,
+                    entryTime: new Date(),
+                    expiryTime: expiryTime,
+                    expiryTimestamp: Date.now() + (expiryTime * 1000),
+                    payout: amount * dynamicPayoutRate,
+                    payoutRate: dynamicPayoutRate, // Guardar la tasa usada
+                    status: 'active'
+                };
+				
+				// AQUI SE INICIA LA VARIABLE "trade"
+
+				console.log('MIGBEN inicio ... trade');
+				console.log(trade);
+
+                this.state.balance -= amount;
+                this.updateWalletMeta(this.state.balance);
+                this.state.activeTrades.push(trade);
+                
+                this.updateUI();
+                this.updateActiveTradesDisplay();
+                this.saveData();
+                
+                this.showNotification(`Operación ${direction} abierta por $${amount}`, 'success');
+                
+                setTimeout(() => {
+                    // closeTrade es async, no necesitamos esperar aquí
+                    this.closeTrade(trade.id);
+                }, expiryTime * 1000);
+            }
+
+            async closeTrade(tradeId) {
+                const tradeIndex = this.state.activeTrades.findIndex(trade => trade.id === tradeId);
+                if (tradeIndex === -1) return;
+                
+                const trade = this.state.activeTrades[tradeIndex];
+                // Obtener precio del activo correspondiente al trade (no el activo visible)
+                const exitPrice = await this.ensureLatestPriceFor(trade.asset, 0);
+                const priceChange = exitPrice - trade.entryPrice;
+                
+                let isWin = false;
+                if (trade.direction === 'UP') {
+                    isWin = priceChange > 0;
+                } else {
+                    isWin = priceChange < 0;
+                }
+                
+                const profit = isWin ? trade.payout : -trade.amount;
+                this.state.balance += isWin ? (trade.amount + trade.payout) : 0;
+                
+                const historyRecord = {
+                    ...trade,
+                    exitPrice: exitPrice,
+                    exitTime: new Date(),
+                    priceChange: priceChange,
+                    result: isWin ? 'win' : 'lose',
+                    profit: profit,
+                    status: 'closed',
+                    closedEarly: false
+                };
+                
+                this.state.tradeHistory.unshift(historyRecord);
+                this.state.activeTrades.splice(tradeIndex, 1);
+                
+                this.updateUI();
+                this.updateActiveTradesDisplay();
+                this.updateHistoryDisplay();
+                
+                const message = `Operación ${isWin ? 'GANADA' : 'PERDIDA'}: ${isWin ? '+' : ''}$${profit.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                this.showNotification(message, isWin ? 'success' : 'error');
+                
+                this.saveData();
+                this.updateWalletMeta(this.state.balance);
+                // Enviar operación cerrada al servidor si el usuario está logueado
+                this.sendTradeToServer(historyRecord);
+            }
+
+            async closeTradeEarly(tradeId) {
+
+				console.log('MIGBEN - SE ACTIVA closeTradeEarly');
+
+                // const tradeIndex = this.state.activeTrades.findIndex(trade => trade.id === tradeId);
+				
+				const tradeIndex = this.state.activeTrades.findIndex(trade => String(trade.id) === String(tradeId));
+
+                if (tradeIndex === -1) return;
+
+                
+                const trade = this.state.activeTrades[tradeIndex];
+                
+                if (!confirm(`¿Cerrar operación ${trade.direction} de $${trade.amount} anticipadamente?`)) {
+                    return;
+                }
+
+
+                const exitPrice = await this.ensureLatestPriceFor(trade.asset, 0);
+                const priceChange = exitPrice - trade.entryPrice;
+                
+                // En cierre anticipado, aplicar penalización del 20%
+                let isWin = false;
+                if (trade.direction === 'UP') {
+                    isWin = priceChange > 0;
+                } else {
+                    isWin = priceChange < 0;
+                }
+                
+                // Reducir ganancia en cierre anticipado
+                const earlyClosePenalty = 0.2; // 20% de penalización
+                const fullProfit = isWin ? trade.payout : -trade.amount;
+                const earlyProfit = isWin ? (trade.payout * (1 - earlyClosePenalty)) : (-trade.amount * 0.5); // Menor pérdida si se cierra temprano perdiendo
+                
+                this.state.balance += isWin ? (trade.amount + earlyProfit) : (trade.amount * 0.5);
+                
+                const historyRecord = {
+                    ...trade,
+                    exitPrice: exitPrice,
+                    exitTime: new Date(),
+                    priceChange: priceChange,
+                    result: isWin ? 'win' : 'lose',
+                    profit: earlyProfit,
+                    status: 'closed',
+                    closedEarly: true
+                };
+                
+                this.state.tradeHistory.unshift(historyRecord);
+                this.state.activeTrades.splice(tradeIndex, 1);
+                
+                this.updateUI();
+                this.updateActiveTradesDisplay();
+                this.updateHistoryDisplay();
+                
+                const message = `Operación cerrada anticipadamente: ${this.formatMoney(earlyProfit, 2)} (penalización aplicada)`;
+                this.showNotification(message, 'warning');
+                
+                this.saveData();
+                this.updateWalletMeta(this.state.balance);
+
+                // Enviar al servidor
+                this.sendTradeToServer(historyRecord);
+            }
+
+            updateUI() {
+                // Actualizar balance
+                if (this.elements.balance) {
+                    this.elements.balance.textContent = this.formatMoney(this.state.balance, 2);
+                }
+                
+                // Actualizar precio actual
+                if (this.elements.current_price) {
+                    this.elements.current_price.textContent = this.formatMoney(this.state.currentPrice, 2);
+                }
+                
+                // Actualizar información extendida del mercado con datos reales
+                if (this.elements.volume) {
+                    this.elements.volume.textContent = this.state.marketData.volume || '--';
+                }
+                
+                if (this.elements.price_change_value) {
+                    const changeValue = this.state.marketData.change || 0;
+                    this.elements.price_change_value.textContent = this.formatMoney(changeValue, 2);
+                    this.elements.price_change_value.className = `price-stat-value ${changeValue >= 0 ? 'positive' : 'negative'}`;
+                }
+                
+                if (this.elements.previous_close) {
+                    this.elements.previous_close.textContent = this.state.marketData.previousClose > 0 
+                        ? this.formatMoney(this.state.marketData.previousClose, 2)
+                        : '--';
+                }
+                
+                if (this.elements.last_updated && this.state.marketData.lastUpdated) {
+                    let updateTime;
+                    try {
+                        updateTime = new Date(this.state.marketData.lastUpdated);
+                        if (isNaN(updateTime.getTime())) {
+                            updateTime = new Date(); // Usar tiempo actual si no se puede parsear
+                        }
+                    } catch (error) {
+                        updateTime = new Date(); // Usar tiempo actual en caso de error
+                    }
+                    
+                    this.elements.last_updated.textContent = updateTime.toLocaleTimeString('es-ES', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit'
+                    });
+                }
+                
+                // Mostrar información adicional del mercado si está disponible
+                if (this.state.marketData.dayHigh && this.elements.day_high) {
+                    this.elements.day_high.textContent = `$${this.state.marketData.dayHigh.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                }
+                
+                if (this.state.marketData.dayLow && this.elements.day_low) {
+                    this.elements.day_low.textContent = `$${this.state.marketData.dayLow.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                }
+                
+                if (this.state.marketData.open && this.elements.open_price) {
+                    this.elements.open_price.textContent = `$${this.state.marketData.open.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                }
+                
+                // Cambio de precio principal
+                if (this.elements.price_change) {
+                    if (this.state.marketData.changePercent) {
+                        this.elements.price_change.textContent = this.state.marketData.changePercent;
+                        const change = this.state.marketData.change || 0;
+                        this.elements.price_change.className = `price-change ${change >= 0 ? 'positive' : 'negative'}`;
+                    } else if (this.state.priceHistory.length > 1) {
+                        const currentPrice = this.state.priceHistory[this.state.priceHistory.length - 1];
+                        const previousPrice = this.state.priceHistory[this.state.priceHistory.length - 2];
+                        const change = ((currentPrice.price - previousPrice.price) / previousPrice.price) * 100;
+                        
+                        this.elements.price_change.textContent = `${change >= 0 ? '+' : ''}${this.formatNumber(change, 2)}%`;
+                        this.elements.price_change.className = `price-change ${change >= 0 ? 'positive' : 'negative'}`;
+                    }
+                }
+                
+                // Estado del mercado
+                if (this.elements.market_status) {
+                    const now = new Date();
+                    const isMarketHours = this.isMarketOpen(now);
+                    
+                    this.elements.market_status.className = `market-status ${isMarketHours ? 'open' : 'closed'}`;
+                    this.elements.market_status.querySelector('span').textContent = isMarketHours ? 'Mercado Abierto' : 'Mercado Cerrado';
+                }
+                
+                // Actualizar displays de payout
+                this.updatePayoutDisplays();
+                
+                // Contador de operaciones activas
+                if (this.elements.active_count) {
+                    this.elements.active_count.textContent = this.state.activeTrades.length;
+                }
+                
+                // Actualizar historial si existe
+                this.updateHistoryDisplay();
+                
+                // Log reducido - solo cada 10 actualizaciones
+                if (!this._uiUpdateCount) this._uiUpdateCount = 0;
+                this._uiUpdateCount++;
+                if (this._uiUpdateCount % 10 === 0) {
+                    console.log(`💹 UI Update #${this._uiUpdateCount} - Balance: $${this.state.balance.toFixed(2)}, Price: $${this.state.currentPrice.toFixed(2)}`);
+                }
+            }
+
+            isMarketOpen(date) {
+                const hour = date.getHours();
+                const day = date.getDay(); // 0 = Sunday, 6 = Saturday
+                
+                // Mercado abierto de lunes a viernes, 9:30 AM a 4:00 PM ET (simplificado)
+                return day >= 1 && day <= 5 && hour >= 9 && hour < 16;
+            }
+
+            updatePayoutDisplays() {
+                const amount = parseFloat(this.elements.investment_amount?.value || 10);
+                
+                // Usar payout dinámico basado en volatilidad actual
+                const dynamicPayoutRate = this.calculateDynamicPayout();
+                const payout = amount * dynamicPayoutRate;
+                
+                if (this.elements.payout_up) {
+                    this.elements.payout_up.textContent = this.formatNumber(payout, 2);
+                }
+                if (this.elements.payout_down) {
+                    this.elements.payout_down.textContent = this.formatNumber(payout, 2);
+                }
+                if (this.elements.payout_rate) {
+                    // Mostrar el porcentaje dinámico actualizado
+                    this.elements.payout_rate.textContent = `${(dynamicPayoutRate * 100).toFixed(1)}%`;
+                }
+                
+                // Agregar indicador visual de volatilidad
+                const volatilityIndicator = this.getVolatilityLevel(dynamicPayoutRate);
+                if (this.elements.payout_rate && this.elements.payout_rate.parentElement) {
+                    const parent = this.elements.payout_rate.parentElement;
+                    parent.setAttribute('data-volatility', volatilityIndicator);
+                    parent.title = this.getVolatilityDescription(volatilityIndicator);
+                }
+            }
+
+            updateActiveTradesDisplay() {
+                if (!this.elements.active_trades_list) return;
+                
+                const container = this.elements.active_trades_list;
+                
+                if (this.state.activeTrades.length === 0) {
+                    container.innerHTML = `
+                        <div class="empty-state">
+                            <i class="fas fa-chart-line empty-icon"></i>
+                            <p>No hay operaciones activas</p>
+                        </div>
+                    `;
+                    return;
+                }
+                
+                container.innerHTML = this.state.activeTrades.map(trade => {
+                    const timeLeft = Math.max(0, trade.expiryTimestamp - Date.now());
+                    const secondsLeft = Math.floor(timeLeft / 1000);
+                    const progress = ((trade.expiryTime * 1000 - timeLeft) / (trade.expiryTime * 1000)) * 100;
+                    
+                    // Calcular ganancia/pérdida actual con precio del activo del trade
+                    const livePrice = this.getCachedPriceFor(trade.asset) ?? trade.entryPrice;
+                    const currentPnL = livePrice - trade.entryPrice;
+                    const isCurrentlyWinning = (trade.direction === 'UP' && currentPnL > 0) || 
+                                            (trade.direction === 'DOWN' && currentPnL < 0);
+                    
+                    return `
+                        <div class="list-item">
+                            <div class="item-header">
+                                <span class="asset-name">${trade.asset}</span>
+                                <span class="direction-badge ${trade.direction.toLowerCase()}">${trade.direction}</span>
+                            </div>
+                            <div class="item-details">
+                                    <div>
+                                        <div>${this.formatMoney(trade.amount, 2)} → ${this.formatMoney(trade.entryPrice, 2)}</div>
+                                    <div style="font-size: 10px; color: ${isCurrentlyWinning ? '#00d4aa' : '#ff4757'}">
+                                        ${isCurrentlyWinning ? 'GANANDO' : 'PERDIENDO'} (${this.formatMoney(currentPnL, 2)})
+                                    </div>
+                                </div>
+                                <div class="trade-actions">
+                                    <span>${secondsLeft}s</span>
+<button type="button" class="close-trade-btn" title="Cerrar anticipadamente" aria-label="Cerrar operación anticipadamente" data-trade-id="${trade.id}" onclick="window.inveoSimulator_${this.uniqueId}.closeTradeEarly('${trade.id}')">
+                                        <span aria-hidden="true">✖</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            }
+
+            updateHistoryDisplay() {
+                if (!this.elements.history_list) return;
+                
+                const totalTrades = this.state.tradeHistory.length;
+                const winningTrades = this.state.tradeHistory.filter(trade => trade.result === 'win').length;
+                const losingTrades = totalTrades - winningTrades;
+                const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
+                
+                if (this.elements.total_trades) this.elements.total_trades.textContent = totalTrades;
+                if (this.elements.winning_trades) this.elements.winning_trades.textContent = winningTrades;
+                if (this.elements.losing_trades) this.elements.losing_trades.textContent = losingTrades;
+                if (this.elements.win_rate) this.elements.win_rate.textContent = `${winRate.toFixed(1)}%`;
+                
+                const container = this.elements.history_list;
+                
+                if (totalTrades === 0) {
+                    container.innerHTML = `
+                        <div class="empty-state">
+                            <i class="fas fa-chart-bar empty-icon"></i>
+                            <p>Sin historial de operaciones</p>
+                            <small>Realiza tu primera operación para ver el historial</small>
+                        </div>
+                    `;
+                    return;
+                }
+                
+                const recentTrades = this.state.tradeHistory.slice(0, 20);
+                
+                container.innerHTML = recentTrades.map(trade => {
+                    // Asegurarse de que exitTime es un objeto Date válido
+                    let exitTimeStr = 'N/A';
+                    let entryTimeStr = 'N/A';
+                    try {
+                        if (trade.exitTime) {
+                            const exitDate = trade.exitTime instanceof Date ? trade.exitTime : new Date(trade.exitTime);
+                            if (!isNaN(exitDate.getTime())) {
+                                exitTimeStr = exitDate.toLocaleTimeString('es-ES');
+                            }
+                        }
+                        if (trade.entryTime) {
+                            const entryDate = trade.entryTime instanceof Date ? trade.entryTime : new Date(trade.entryTime);
+                            if (!isNaN(entryDate.getTime())) {
+                                entryTimeStr = entryDate.toLocaleTimeString('es-ES');
+                            }
+                        }
+                    } catch (error) {
+                        console.warn('Error formateando fechas:', error);
+                    }
+                    
+                    const priceChange = trade.exitPrice - trade.entryPrice;
+                    const priceChangePercent = ((priceChange / trade.entryPrice) * 100);
+                    
+                    return `
+                        <div class="list-item">
+                            <div class="item-header">
+                                <span class="asset-name">${trade.asset}</span>
+                                <div style="display: flex; gap: 5px; align-items: center;">
+                                    <span class="direction-badge ${trade.direction.toLowerCase()}">${trade.direction}</span>
+                                    ${trade.closedEarly ? '<span style="font-size: 9px; background: #ff4757; color: white; padding: 1px 4px; border-radius: 2px;">EARLY</span>' : ''}
+                                </div>
+                            </div>
+                            <div class="item-details">
+                                <div style="display: flex; flex-direction: column; font-size: 11px;">
+                                    <span>$${trade.amount.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} → ${trade.entryPrice.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                                    <span style="color: #8892b0;">${entryTimeStr}</span>
+                                </div>
+                                <div style="display: flex; flex-direction: column; text-align: right;">
+                                    <span class="profit ${trade.profit >= 0 ? 'positive' : 'negative'}">
+                                        ${trade.profit >= 0 ? '+' : ''}$${trade.profit.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </span>
+                                    <span style="font-size: 10px; color: ${priceChange >= 0 ? '#00d4aa' : '#ff4757'}">
+                                        ${priceChangePercent >= 0 ? '+' : ''}${priceChangePercent.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
+                                    </span>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            }
+
+            startRealTimeUpdates() {
+                console.log('🔄 Iniciando actualizaciones en tiempo real con INVEO API...');
+                
+                // Actualizar precios cada 3 segundos desde INVEO API
+                this.intervals.priceUpdate = setInterval(async () => {
+                    try {
+                        const price = await this.fetchAssetPrice();
+                        if (price !== null && price !== undefined && price > 0) {
+                            this.updatePrice(price);
+                        }
+                    } catch (error) {
+                        console.warn('⚠️ Error actualizando precio desde INVEO API:', error.message);
+                        // Solo mostrar notificación si hay muchos errores consecutivos
+                        if (this.state.apiFailures >= this.config.maxApiFailures) {
+                            this.showNotification('Problemas de conexión con INVEO API', 'warning');
+                        }
+                    }
+                }, this.config.updateInterval);
+                
+                // Actualizar precios de activos de operaciones activas (no visibles) periódicamente
+                const refreshMs = this.config.activeAssetsRefreshMs || 5000; // 5s exactos
+                this.intervals.activeAssetsUpdate = setInterval(async () => {
+                    try {
+                        // Tomar símbolos únicos en operaciones activas distintos al activo visible
+                        const symbols = Array.from(new Set(this.state.activeTrades.map(t => t.asset)))
+                                          .filter(sym => sym && sym !== this.state.currentAsset);
+                        if (symbols.length === 0) return;
+                        // Consultar precios en paralelo y refrescar cache
+                        await Promise.all(symbols.map(sym => this.fetchPriceForAsset(sym)));
+                        // Refrescar PnL en UI de activas
+                        this.updateActiveTradesDisplay();
+                    } catch (e) {
+                        console.warn('No se pudieron refrescar precios de activos activos:', e.message || e);
+                    }
+                }, refreshMs);
+                
+                // Verificar operaciones activas cada segundo
+                this.intervals.tradeChecks = setInterval(() => {
+                    this.updateActiveTradesDisplay();
+                }, 1000);
+                
+                console.log('✅ Actualizaciones en tiempo real configuradas con INVEO API');
+            }
+
+            stopRealTimeUpdates() {
+                Object.values(this.intervals).forEach(interval => {
+                    if (interval) clearInterval(interval);
+                });
+            }
+
+            clearHistory() {
+                if (this.state.tradeHistory.length === 0) return;
+                
+                if (confirm('¿Estás seguro de que quieres limpiar el historial?')) {
+                    this.state.tradeHistory = [];
+                    this.updateHistoryDisplay();
+                    this.saveData();
+                    this.showNotification('Historial limpiado', 'success');
+                }
+            }
+
+            resetData() {
+                if (!confirm('Esto restablecerá el saldo, historial y activo seleccionado. ¿Continuar?')) return;
+                // Restablecer estado base
+                this.state.activeTrades = [];
+                this.state.tradeHistory = [];
+                this.state.balance = this.config.defaultBalance;
+                this.state.currentPrice = 0;
+                this.state.priceHistory = [];
+                // Restablecer activo por defecto
+                this.state.currentAsset = 'AAPL';
+                if (this.elements.asset_select) {
+                    this.elements.asset_select.value = 'AAPL';
+                }
+                // Limpiar almacenamiento persistente
+                this.clearStoredData();
+                // Refrescar UI
+                this.updateUI();
+                this.updateActiveTradesDisplay();
+                this.updateHistoryDisplay();
+                // Intentar recargar precio del activo por defecto
+                try { this.changeAsset('AAPL'); } catch (e) { /* no-op */ }
+                // Guardar estado limpio
+                this.saveData();
+                this.updateWalletMeta(this.state.balance);
+                this.showNotification('Datos restablecidos', 'success');
+            }
+
+            exportToCSV() {
+                if (this.state.tradeHistory.length === 0) {
+                    this.showNotification('No hay datos para exportar', 'warning');
+                    return;
+                }
+
+                const headers = [
+                    'Fecha/Hora Entrada',
+                    'Fecha/Hora Salida', 
+                    'Activo',
+                    'Dirección',
+                    'Monto',
+                    'Precio Entrada',
+                    'Precio Salida',
+                    'Tiempo (s)',
+                    'Resultado',
+                    'Ganancia/Pérdida',
+                    'Cierre Anticipado'
+                ];
+
+                const csvData = this.state.tradeHistory.map(trade => [
+                    this.formatDateForExport(trade.entryTime),
+                    this.formatDateForExport(trade.exitTime),
+                    trade.asset,
+                    trade.direction,
+                    trade.amount.toFixed(2),
+                    trade.entryPrice.toFixed(2),
+                    trade.exitPrice.toFixed(2),
+                    trade.expiryTime,
+                    trade.result.toUpperCase(),
+                    trade.profit.toFixed(2),
+                    trade.closedEarly ? 'SÍ' : 'NO'
+                ]);
+
+                const csvContent = [headers, ...csvData]
+                    .map(row => row.map(cell => `"${cell}"`).join(','))
+                    .join('\n');
+
+                this.downloadFile(csvContent, `historial_trading_${new Date().toISOString().split('T')[0]}.csv`, 'text/csv');
+                this.showNotification('Historial exportado a CSV', 'success');
+            }
+
+            exportToExcel() {
+                if (this.state.tradeHistory.length === 0) {
+                    this.showNotification('No hay datos para exportar', 'warning');
+                    return;
+                }
+
+                // Crear tabla HTML que Excel puede interpretar
+                const htmlTable = this.createHTMLTable();
+                const excelContent = `
+                    <html>
+                        <head>
+                            <meta charset="UTF-8">
+                            <style>
+                                table { border-collapse: collapse; width: 100%; }
+                                th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+                                th { background-color: #f2f2f2; font-weight: bold; }
+                                .win { color: green; font-weight: bold; }
+                                .lose { color: red; font-weight: bold; }
+                            </style>
+                        </head>
+                        <body>
+                            <h2>Historial de Trading - ${new Date().toLocaleDateString()}</h2>
+                            ${htmlTable}
+                            <p>Total de operaciones: ${this.state.tradeHistory.length}</p>
+                            <p>Operaciones ganadoras: ${this.state.tradeHistory.filter(t => t.result === 'win').length}</p>
+                            <p>Tasa de éxito: ${((this.state.tradeHistory.filter(t => t.result === 'win').length / this.state.tradeHistory.length) * 100).toFixed(1)}%</p>
+                        </body>
+                    </html>
+                `;
+
+                this.downloadFile(excelContent, `historial_trading_${new Date().toISOString().split('T')[0]}.xls`, 'application/vnd.ms-excel');
+                this.showNotification('Historial exportado a Excel', 'success');
+            }
+
+            createHTMLTable() {
+                const headers = [
+                    'Fecha/Hora Entrada', 'Fecha/Hora Salida', 'Activo', 'Dirección', 
+                    'Monto', 'Precio Entrada', 'Precio Salida', 'Tiempo (s)', 
+                    'Resultado', 'Ganancia/Pérdida', 'Cierre Anticipado'
+                ];
+
+                const headerRow = '<tr>' + headers.map(h => `<th>${h}</th>`).join('') + '</tr>';
+                
+                const dataRows = this.state.tradeHistory.map(trade => {
+                    const resultClass = trade.result === 'win' ? 'win' : 'lose';
+                    return `
+                        <tr>
+                            <td>${this.formatDateForExport(trade.entryTime)}</td>
+                            <td>${this.formatDateForExport(trade.exitTime)}</td>
+                            <td>${trade.asset}</td>
+                            <td>${trade.direction}</td>
+                            <td>$${trade.amount.toFixed(2)}</td>
+                            <td>$${trade.entryPrice.toFixed(2)}</td>
+                            <td>$${trade.exitPrice.toFixed(2)}</td>
+                            <td>${trade.expiryTime}</td>
+                            <td class="${resultClass}">${trade.result.toUpperCase()}</td>
+                            <td class="${resultClass}">$${trade.profit.toFixed(2)}</td>
+                            <td>${trade.closedEarly ? 'SÍ' : 'NO'}</td>
+                        </tr>
+                    `;
+                }).join('');
+
+                return `<table>${headerRow}${dataRows}</table>`;
+            }
+
+            formatDateForExport(date) {
+                if (!date) return '';
+                const d = date instanceof Date ? date : new Date(date);
+                return d.toLocaleString('es-ES');
+            }
+
+            downloadFile(content, filename, mimeType) {
+                const blob = new Blob([content], { type: mimeType + ';charset=utf-8;' });
+                const link = document.createElement('a');
+                
+                if (link.download !== undefined) {
+                    const url = URL.createObjectURL(blob);
+                    link.setAttribute('href', url);
+                    link.setAttribute('download', filename);
+                    link.style.visibility = 'hidden';
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                    URL.revokeObjectURL(url);
+                }
+            }
+
+            showNotification(message, type = 'success') {
+                if (!this.elements.notifications) return;
+                
+                const notification = document.createElement('div');
+                notification.className = `notification ${type}`;
+                notification.innerHTML = `
+                    <div class="notification-content">
+                        <i class="fas fa-${this.getNotificationIcon(type)}"></i>
+                        <span>${message}</span>
+                    </div>
+                `;
+                
+                this.elements.notifications.appendChild(notification);
+                
+                setTimeout(() => notification.classList.add('show'), 100);
+                
+                setTimeout(() => {
+                    notification.classList.remove('show');
+                    setTimeout(() => {
+                        if (notification.parentNode) {
+                            notification.parentNode.removeChild(notification);
+                        }
+                    }, 300);
+                }, 3000);
+            }
+
+            getNotificationIcon(type) {
+                const icons = {
+                    success: 'check-circle',
+                    error: 'exclamation-circle',
+                    warning: 'exclamation-triangle'
+                };
+                return icons[type] || 'info-circle';
+            }
+
+            showLoading() {
+                this.state.isLoading = true;
+                if (this.elements.loading_overlay) {
+                    this.elements.loading_overlay.style.display = 'flex';
+                }
+            }
+
+            hideLoading() {
+                this.state.isLoading = false;
+                if (this.elements.loading_overlay) {
+                    this.elements.loading_overlay.style.display = 'none';
+                }
+            }
+
+            destroy() {
+                this.stopRealTimeUpdates();
+                if (this.chart) {
+                    this.chart.destroy();
+                }
+                this.saveData();
+            }
+
+            // Métodos de debug para verificar el estado
+            getStatus() {
+                return {
+                    uniqueId: this.uniqueId,
+                    currentPrice: this.state.currentPrice,
+                    balance: this.state.balance,
+                    priceHistoryLength: this.state.priceHistory.length,
+                    activeTrades: this.state.activeTrades.length,
+                    historyTrades: this.state.tradeHistory.length,
+                    isLoading: this.state.isLoading,
+                    chartInitialized: !!this.chart,
+                    intervalsActive: {
+                        priceUpdate: !!this.intervals.priceUpdate,
+                        tradeChecks: !!this.intervals.tradeChecks
+                    },
+                    lastUpdate: this.state.lastUpdate,
+                    elementsFound: Object.keys(this.elements).filter(key => this.elements[key]).length
+                };
+            }
+
+            // Método para testing manual
+            async testAPI() {
+                console.log('🧪 Probando API manualmente...');
+                try {
+                    const price = await this.fetchAssetPrice();
+                    console.log('✅ API Test exitoso, precio:', price);
+                    return price;
+                } catch (error) {
+                    console.error('❌ API Test falló:', error);
+                    return null;
+                }
+            }
+        }
+
+        // Versión simplificada del simulador sin Chart.js (fallback)
+        class InveoTradingSimulatorLite {
+            constructor(uniqueId) {
+                this.uniqueId = uniqueId;
+                this.config = {
+                    baseApiUrl: 'https://inveo.com.co/inveo_apis_trade/socket_stocks/individual_stocks.php',
+                    defaultBalance: 1000,
+                    minInvestment: 1,
+                    maxInvestment: 1000,
+                    updateInterval: 3000,
+                    payoutRates: { default: 0.85 }
+                };
+                
+                this.state = {
+                    balance: this.config.defaultBalance,
+                    currentAsset: 'AAPL',
+                    currentPrice: 0,
+                    priceHistory: [],
+                    activeTrades: [],
+                    tradeHistory: [],
+                    isLoading: false
+                };
+                
+                this.elements = {};
+                this.intervals = { priceUpdate: null };
+                
+                this.init();
+            }
+            
+            init() {
+                console.log('🚀 Iniciando simulador básico (sin gráfico)...');
+                
+                this.initializeDOM();
+                this.loadConfigFromContainer();
+                this.loadStoredData();
+                this.bindEvents();
+                this.fetchInitialData();
+                this.startUpdates();
+                
+                // Ocultar el contenedor del gráfico
+                const chartContainer = document.querySelector(`#${this.uniqueId} .chart-container`);
+                if (chartContainer) {
+                    chartContainer.innerHTML = '<div style="display: flex; align-items: center; justify-content: center; height: 100%; color: #8892b0;"><i class="fas fa-chart-line" style="font-size: 24px; margin-right: 10px;"></i><span>Gráfico no disponible</span></div>';
+                }
+                
+                console.log('✅ Simulador básico iniciado correctamente');
+            }
+            
+            initializeDOM() {
+                const container = document.getElementById(this.uniqueId);
+                if (!container) return;
+                
+                this.elements = {
+                    balance: container.querySelector('.balance-amount'),
+                    current_price: container.querySelector('.current-price'),
+                    price_change: container.querySelector('.price-change'),
+                    asset_select: container.querySelector('.asset-dropdown'),
+                    investment_amount: container.querySelector('.investment-amount'),
+                    trade_up: container.querySelector('.trade-up'),
+                    trade_down: container.querySelector('.trade-down'),
+                    payout_up: container.querySelector('.payout-up'),
+                    payout_down: container.querySelector('.payout-down'),
+                    notifications: container.querySelector('.notifications')
+                };
+            }
+            
+            loadConfigFromContainer() {
+                const container = document.getElementById(this.uniqueId);
+                if (container && container.dataset.config) {
+                    try {
+                        const config = JSON.parse(container.dataset.config);
+                        if (config.balance) this.state.balance = config.balance;
+                        this.config.defaultBalance = this.state.balance;
+                    } catch (error) {
+                        console.error('Error parsing config:', error);
+                    }
+                }
+            }
+            
+            loadStoredData() {
+                try {
+                    const storageKey = `inveo_trading_data_${this.uniqueId}`;
+                    const stored = localStorage.getItem(storageKey);
+                    if (stored) {
+                        const data = JSON.parse(stored);
+                        this.state.balance = data.balance || this.config.defaultBalance;
+                        this.state.currentAsset = data.currentAsset || 'AAPL';
+                        this.updateUI();
+                    }
+                } catch (error) {
+                    console.error('Error loading stored data:', error);
+                }
+            }
+            
+            bindEvents() {
+                if (this.elements.trade_up) {
+                    this.elements.trade_up.addEventListener('click', () => this.showNotification('Funcionalidad de trading disponible solo con gráfico', 'warning'));
+                }
+                if (this.elements.trade_down) {
+                    this.elements.trade_down.addEventListener('click', () => this.showNotification('Funcionalidad de trading disponible solo con gráfico', 'warning'));
+                }
+            }
+            
+            async fetchInitialData() {
+                try {
+                    const price = await this.fetchAssetPrice();
+                    if (price > 0) {
+                        this.state.currentPrice = price;
+                        this.updateUI();
+                        console.log('✅ Datos reales de INVEO cargados:', price);
+                    }
+                } catch (error) {
+                    console.error('❌ Error obteniendo datos de INVEO API:', error);
+                    this.showNotification('Error conectando con INVEO API', 'error');
+                }
+            }
+            
+            async fetchAssetPrice() {
+                try {
+                    const url = `${this.config.baseApiUrl}?action=get&symbol=${this.state.currentAsset}`;
+                    const response = await fetch(url, {
+                        method: 'GET',
+                        headers: {
+                            'Accept': 'application/json',
+                            'Cache-Control': 'no-cache'
+                        }
+                    });
+                    
+                    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+                    
+                    const apiResponse = await response.json();
+                    
+                    // Estructura real de INVEO API: success, data.price_data.current_price
+                    if (apiResponse && apiResponse.success && apiResponse.data && apiResponse.data.price_data) {
+                        const newPrice = parseFloat(apiResponse.data.price_data.current_price);
+                        
+                        if (!isNaN(newPrice) && newPrice > 0) {
+                            console.log(`✅ Precio INVEO - ${apiResponse.data.symbol}: $${newPrice.toFixed(2)}`);
+                            return newPrice;
+                        }
+                    }
+                    throw new Error('Invalid API response from INVEO');
+                } catch (error) {
+                    console.error('INVEO API Error:', error);
+                    throw error;
+                }
+            }
+            
+            startUpdates() {
+                this.intervals.priceUpdate = setInterval(async () => {
+                    try {
+                        const price = await this.fetchAssetPrice();
+                        if (price > 0) {
+                            this.state.currentPrice = price;
+                            this.updateUI();
+                        }
+                    } catch (error) {
+                        console.warn('⚠️ Error actualizando desde INVEO API:', error.message);
+                        // Mantener último precio conocido sin generar datos falsos
+                    }
+                }, this.config.updateInterval);
+            }
+            
+            updateUI() {
+                if (this.elements.balance) {
+                    const balFmt = this.state.balance.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    this.elements.balance.textContent = `$${balFmt}`;
+                }
+                
+                if (this.elements.current_price) {
+                    const priceFmt = this.state.currentPrice.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    this.elements.current_price.textContent = `$${priceFmt}`;
+                }
+                
+                if (this.elements.payout_up && this.elements.investment_amount) {
+                    const amount = parseFloat(this.elements.investment_amount.value) || 10;
+                    const payout = amount * 0.85;
+                    const payoutFmt = payout.toLocaleString('es-CO', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    this.elements.payout_up.textContent = payoutFmt;
+                    if (this.elements.payout_down) {
+                        this.elements.payout_down.textContent = payoutFmt;
+                    }
+                }
+            }
+            
+            showNotification(message, type = 'info') {
+                if (!this.elements.notifications) return;
+                
+                const notification = document.createElement('div');
+                notification.className = `notification ${type}`;
+                notification.innerHTML = `<span>${message}</span>`;
+                notification.style.cssText = `
+                    position: fixed; top: 20px; right: 20px; background: #1a1f2e;
+                    border: 1px solid #2d3748; border-radius: 8px; padding: 15px 20px;
+                    color: #ffffff; z-index: 1000; max-width: 300px;
+                    border-left: 4px solid ${type === 'warning' ? '#ff9500' : '#00d4aa'};
+                `;
+                
+                document.body.appendChild(notification);
+                
+                setTimeout(() => {
+                    if (notification.parentNode) {
+                        notification.parentNode.removeChild(notification);
+                    }
+                }, 3000);
+            }
+        }
+
+        // Inicializar cuando el DOM esté listo
+        document.addEventListener('DOMContentLoaded', () => {
+            console.log('🚀 DOM Listo, buscando simuladores...');
+            
+            // Asegurar viewport meta tag para móvil
+            if (!document.querySelector('meta[name="viewport"]')) {
+                const viewportMeta = document.createElement('meta');
+                viewportMeta.name = 'viewport';
+                viewportMeta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+                document.head.appendChild(viewportMeta);
+                console.log('📱 Viewport meta tag agregado para móvil');
+            }
+            
+            // Función para inicializar simuladores
+            function initializeSimulators() {
+                const simulators = document.querySelectorAll('[id^="inveo_sim_"]');
+                console.log('🔍 Simuladores encontrados:', simulators.length);
+                
+                if (simulators.length === 0) {
+                    console.warn('⚠️ No se encontraron simuladores en la página');
+                    return;
+                }
+                
+                simulators.forEach(container => {
+                    console.log('📦 Inicializando simulador:', container.id);
+                    
+                    if (typeof Chart !== 'undefined') {
+                        const uniqueId = container.id;
+                        try {
+                            const simulator = new InveoTradingSimulator(uniqueId);
+                            window[`inveoTrading_${uniqueId}`] = simulator;
+                            window[`inveoSimulator_${uniqueId}`] = simulator; // Para acceso desde botones
+                            console.log('✅ Simulador inicializado correctamente:', uniqueId);
+                        } catch (error) {
+                            console.error('❌ Error inicializando simulador:', uniqueId, error);
+                            // Mostrar simulador sin gráfico como fallback
+                            initializeWithoutChart(uniqueId);
+                        }
+                    } else {
+                        console.error('❌ Chart.js no disponible, iniciando sin gráfico...');
+                        initializeWithoutChart(container.id);
+                    }
+                });
+            }
+            
+            // Fallback: inicializar sin Chart.js
+            function initializeWithoutChart(uniqueId) {
+                try {
+                    console.log('🔄 Inicializando simulador sin gráfico:', uniqueId);
+                    
+                    // Crear una versión simplificada del simulador
+                    window[`inveoTrading_${uniqueId}`] = new InveoTradingSimulatorLite(uniqueId);
+                    console.log('✅ Simulador básico inicializado:', uniqueId);
+                } catch (error) {
+                    console.error('❌ Error en simulador básico:', error);
+                }
+            }
+            
+            // Intentar inicializar inmediatamente
+            if (typeof Chart !== 'undefined') {
+                console.log('✅ Chart.js ya disponible, inicializando...');
+                initializeSimulators();
+            } else {
+                console.log('⏳ Chart.js no disponible, esperando...');
+                
+                // Esperar que Chart.js se cargue
+                let attempts = 0;
+                const maxAttempts = 10;
+                
+                const checkChartJS = setInterval(() => {
+                    attempts++;
+                    console.log(`🔄 Intento ${attempts}/${maxAttempts} - Chart.js disponible:`, typeof Chart !== 'undefined');
+                    
+                    if (typeof Chart !== 'undefined') {
+                        console.log('✅ Chart.js cargado, inicializando simuladores...');
+                        clearInterval(checkChartJS);
+                        initializeSimulators();
+                    } else if (attempts >= maxAttempts) {
+                        console.warn('⚠️ Chart.js no se pudo cargar después de múltiples intentos');
+                        clearInterval(checkChartJS);
+                        // Inicializar sin gráficos
+                        const simulators = document.querySelectorAll('[id^="inveo_sim_"]');
+                        simulators.forEach(container => {
+                            initializeWithoutChart(container.id);
+                        });
+                    }
+                }, 500);
+            }
+        });
+
+        // Limpiar recursos al cerrar la página
+        window.addEventListener('beforeunload', () => {
+            Object.keys(window).forEach(key => {
+                if (key.startsWith('inveoTrading_') && window[key] && typeof window[key].destroy === 'function') {
+                    window[key].destroy();
+                }
+            });
+        });
+
+        // Exportar para uso global
+        window.InveoTradingSimulator = InveoTradingSimulator;
+</script>
